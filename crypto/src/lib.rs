@@ -1,12 +1,11 @@
-//! AETHER Crypto Core v0.1
-//! Implements X3DH + Double Ratchet per blueprint v1.0 spec
-
 pub mod keys;
 pub mod x3dh;
 pub mod ratchet;
 pub mod session;
+pub mod state;
+pub mod storage;
 
-pub use keys::{EphemeralKey, IdentityKey, OneTimePreKey, SignedPreKey};
-pub use ratchet::{DoubleRatchet, Header, RatchetError};
-pub use x3dh::{X3DH, X3DHError};
-pub use session::{Session, SessionError, PreKeyBundle};
+pub use keys::{IdentityKey, SignedPreKey, OneTimePreKey, EphemeralKey};
+pub use session::{Session, PreKeyBundle, SessionError};
+pub use state::{SessionState, IdentityState, SkippedMessageKey};
+pub use storage::{Storage, StorageError};

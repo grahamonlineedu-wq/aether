@@ -6,7 +6,8 @@ use hkdf::Hkdf;
 use sha2::Sha256;
 use thiserror::Error;
 use x25519_dalek::{PublicKey, StaticSecret};
-use zeroize::{Zeroize, ZeroizeOnDrop};
+
+use crate::state::{SessionState, SkippedMessageKey};
 
 #[derive(Error, Debug)]
 pub enum RatchetError {
@@ -22,7 +23,6 @@ pub enum RatchetError {
     ChainError,
 }
 
-#[derive(Zeroize, ZeroizeOnDrop)]
 pub struct SymmetricRatchet {
     chain_key: [u8; 32],
 }
@@ -32,6 +32,10 @@ impl SymmetricRatchet {
         Self {
             chain_key: initial_ck,
         }
+    }
+
+    pub fn chain_key(&self) -> [u8; 32] {
+        self.chain_key
     }
 
     fn next(&mut self) -> Result<[u8; 32], RatchetError> {
@@ -49,7 +53,6 @@ impl SymmetricRatchet {
     }
 }
 
-#[derive(Zeroize, ZeroizeOnDrop)]
 struct DhRatchet {
     our_secret: StaticSecret,
     our_public: PublicKey,
@@ -93,7 +96,6 @@ impl DhRatchet {
     }
 }
 
-#[derive(Zeroize, ZeroizeOnDrop)]
 pub struct DoubleRatchet {
     root_key: [u8; 32],
     dh_ratchet: DhRatchet,
@@ -102,6 +104,8 @@ pub struct DoubleRatchet {
     send_count: u32,
     recv_count: u32,
     prev_send_count: u32,
+    skipped_keys: Vec<SkippedMessageKey>,
+    max_skip: u32,
 }
 
 impl DoubleRatchet {
@@ -114,6 +118,8 @@ impl DoubleRatchet {
             send_count: 0,
             recv_count: 0,
             prev_send_count: 0,
+            skipped_keys: Vec::new(),
+            max_skip: 1000,
         }
     }
 
@@ -130,12 +136,11 @@ impl DoubleRatchet {
             send_count: 0,
             recv_count: 0,
             prev_send_count: 0,
+            skipped_keys: Vec::new(),
+            max_skip: 1000,
         }
     }
 
-    /// For Bob: X3DH responder. Initial ratchet keypair is SPK.
-    /// Sets up receiving chain from Alice's EK. Does NOT rotate.
-    /// Bob keeps SPK until his first send.
     pub fn new_responder(
         shared_secret: [u8; 32],
         spk_secret: StaticSecret,
@@ -148,7 +153,7 @@ impl DoubleRatchet {
         Ok(Self {
             root_key: new_rk,
             dh_ratchet: DhRatchet {
-                our_secret: dh.our_secret.clone(), // FIXED: .clone() required
+                our_secret: dh.our_secret.clone(),
                 our_public: dh.our_public,
                 their_public: Some(their_ek),
             },
@@ -157,6 +162,8 @@ impl DoubleRatchet {
             send_count: 0,
             recv_count: 0,
             prev_send_count: 0,
+            skipped_keys: Vec::new(),
+            max_skip: 1000,
         })
     }
 
@@ -164,23 +171,16 @@ impl DoubleRatchet {
         self.dh_ratchet.our_public
     }
 
-    /// CORRECT SIGNAL SPEC: When receiving new DH key:
-    /// 1. DH with OLD our_key -> new RK + receiving CK
-    /// 2. Rotate to NEW our_key
-    /// 3. DH with NEW our_key -> new RK + sending CK
     pub fn dh_ratchet(&mut self, their_public: PublicKey) -> Result<(), RatchetError> {
         if self.dh_ratchet.their_public == Some(their_public) {
             return Ok(());
         }
 
-        // Step 1: DH with current keypair for receiving chain
         let (rk_intermediate, recv_ck) = self.dh_ratchet.dh(their_public, &self.root_key)?;
         self.receiving_chain = Some(SymmetricRatchet::new(recv_ck));
 
-        // Step 2: Rotate to new keypair for future sending
         self.dh_ratchet.rotate();
 
-        // Step 3: DH with NEW keypair for sending chain
         let (new_rk, send_ck) = self.dh_ratchet.dh(their_public, &rk_intermediate)?;
         self.root_key = new_rk;
         self.sending_chain = Some(SymmetricRatchet::new(send_ck));
@@ -192,7 +192,6 @@ impl DoubleRatchet {
         Ok(())
     }
 
-    /// For Alice after X3DH. Uses EK, does NOT rotate.
     pub fn init_sending_chain(&mut self, their_public: PublicKey) -> Result<(), RatchetError> {
         let (new_rk, send_ck) = self.dh_ratchet.dh(their_public, &self.root_key)?;
         self.root_key = new_rk;
@@ -256,6 +255,46 @@ impl DoubleRatchet {
         self.recv_count += 1;
         Ok(plaintext)
     }
+
+    pub fn to_state(&self, session_id: String, remote_identity: PublicKey) -> SessionState {
+        SessionState {
+            session_id,
+            remote_identity: remote_identity.to_bytes(),
+            root_key: self.root_key,
+            dh_our_secret: self.dh_ratchet.our_secret.to_bytes(),
+            dh_our_public: self.dh_ratchet.our_public.to_bytes(),
+            dh_their_public: self.dh_ratchet.their_public.map(|p| p.to_bytes()),
+            sending_chain_key: self.sending_chain.as_ref().map(|c| c.chain_key()),
+            receiving_chain_key: self.receiving_chain.as_ref().map(|c| c.chain_key()),
+            send_count: self.send_count,
+            recv_count: self.recv_count,
+            prev_send_count: self.prev_send_count,
+            skipped_keys: self.skipped_keys.clone(),
+            max_skip: self.max_skip,
+        }
+    }
+
+    pub fn from_state(state: SessionState) -> Result<Self, RatchetError> {
+        let our_secret = StaticSecret::from(state.dh_our_secret);
+        let our_public = PublicKey::from(state.dh_our_public);
+        let their_public = state.dh_their_public.map(PublicKey::from);
+
+        Ok(Self {
+            root_key: state.root_key,
+            dh_ratchet: DhRatchet {
+                our_secret,
+                our_public,
+                their_public,
+            },
+            sending_chain: state.sending_chain_key.map(SymmetricRatchet::new),
+            receiving_chain: state.receiving_chain_key.map(SymmetricRatchet::new),
+            send_count: state.send_count,
+            recv_count: state.recv_count,
+            prev_send_count: state.prev_send_count,
+            skipped_keys: state.skipped_keys,
+            max_skip: state.max_skip,
+        })
+    }
 }
 
 pub struct Header {
@@ -303,5 +342,12 @@ mod tests {
 
         bob.decrypt(&ct1, &h1, b"").unwrap();
         assert!(bob.decrypt(&ct1, &h1, b"").is_err());
+    }
+
+    #[test]
+    fn test_state_serialization() {
+        let ratchet = DoubleRatchet::new([7u8; 32]);
+        let state = ratchet.to_state("test".to_string(), PublicKey::from([8u8; 32]));
+        let _restored = DoubleRatchet::from_state(state).unwrap();
     }
 }
