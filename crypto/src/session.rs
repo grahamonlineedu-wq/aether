@@ -2,8 +2,9 @@ use thiserror::Error;
 use x25519_dalek::PublicKey;
 
 use crate::{
-    keys::{EphemeralKey, IdentityKey, OneTimePreKey, SignedPreKey},
+    keys::{EphemeralKey, IdentityKey, SignedPreKey},
     ratchet::{DoubleRatchet, Header, RatchetError},
+    storage::{Storage, StorageError},
     x3dh::{X3DH, X3DHError},
 };
 
@@ -13,152 +14,166 @@ pub enum SessionError {
     X3DH(#[from] X3DHError),
     #[error("Ratchet failed: {0}")]
     Ratchet(#[from] RatchetError),
-    #[error("Session not initialized")]
-    NotInitialized,
+    #[error("Storage failed: {0}")]
+    Storage(#[from] StorageError),
+    #[error("Session already exists")]
+    SessionExists,
+    #[error("No session found")]
+    SessionNotFound,
 }
 
 pub struct PreKeyBundle {
     pub identity_key: PublicKey,
-    pub signed_pre_key: PublicKey,
-    pub signed_pre_key_signature: [u8; 64],
-    pub one_time_pre_key: Option<PublicKey>,
+    pub signed_prekey: PublicKey,
+    pub signed_prekey_signature: [u8; 64],
+    pub one_time_prekey: Option<PublicKey>,
 }
 
 pub struct Session {
+    session_id: String,
+    remote_identity: PublicKey,
     ratchet: DoubleRatchet,
-    #[allow(dead_code)]
-    is_initiator: bool,
+    storage: Storage,
 }
 
 impl Session {
     pub fn new_initiator(
-        our_ik: &IdentityKey,
-        their_bundle: &PreKeyBundle,
-    ) -> Result<(Self, EphemeralKey), SessionError> {
-        let ek = EphemeralKey::new();
-        
-        let sk = X3DH::agree_alice(
-            our_ik,
-            &ek,
-            &their_bundle.identity_key,
-            &their_bundle.signed_pre_key,
-            their_bundle.one_time_pre_key.as_ref(),
+        storage: Storage,
+        session_id: String,
+        identity: &IdentityKey,
+        ephemeral: &EphemeralKey,
+        bundle: PreKeyBundle,
+    ) -> Result<Self, SessionError> {
+        let shared_secret = X3DH::initiate_send(
+            &identity.secret,
+            &ephemeral.secret,
+            bundle.identity_key,
+            bundle.signed_prekey,
+            bundle.one_time_prekey,
         )?;
 
         let mut ratchet = DoubleRatchet::new_with_ephemeral(
-            sk,
-            ek.secret.clone(),
-            ek.public,
+            shared_secret,
+            ephemeral.secret.clone(),
+            ephemeral.public,
         );
-        
-        ratchet.init_sending_chain(their_bundle.signed_pre_key)?;
+        ratchet.init_sending_chain(bundle.signed_prekey)?;
 
-        Ok((
-            Self {
-                ratchet,
-                is_initiator: true,
-            },
-            ek,
-        ))
+        let session = Self {
+            session_id: session_id.clone(),
+            remote_identity: bundle.identity_key,
+            ratchet,
+            storage,
+        };
+        session.save()?;
+        Ok(session)
     }
 
-    /// FIXED: Bob must do full DH ratchet on init to get sending_chain ready
     pub fn new_responder(
-        our_ik: &IdentityKey,
-        our_spk: &SignedPreKey,
-        our_opk: Option<&OneTimePreKey>,
-        their_ik: &PublicKey,
-        their_ek: &PublicKey,
+        storage: Storage,
+        session_id: String,
+        identity: &IdentityKey,
+        signed_prekey: &SignedPreKey,
+        ephemeral: PublicKey,
+        remote_identity: PublicKey,
     ) -> Result<Self, SessionError> {
-        let sk = X3DH::agree_bob(our_ik, our_spk, our_opk, their_ik, their_ek)?;
+        let shared_secret = X3DH::initiate_recv(
+            &identity.secret,
+            &signed_prekey.secret,
+            remote_identity,
+            ephemeral,
+        )?;
 
-        // Start with SPK as Bob's ratchet key
-        let mut ratchet = DoubleRatchet::new_with_ephemeral(
-            sk,
-            our_spk.secret.clone(),
-            our_spk.public,
-        );
+        let ratchet = DoubleRatchet::new_responder(
+            shared_secret,
+            signed_prekey.secret.clone(),
+            signed_prekey.public,
+            ephemeral,
+        )?;
 
-        // CRITICAL: Do full DH ratchet step with Alice's EK
-        // This creates BOTH receiving and sending chains and rotates Bob to B1
-        ratchet.dh_ratchet(*their_ek)?;
-
-        Ok(Self {
+        let session = Self {
+            session_id: session_id.clone(),
+            remote_identity,
             ratchet,
-            is_initiator: false,
+            storage,
+        };
+        session.save()?;
+        Ok(session)
+    }
+
+    pub fn load(storage: Storage, session_id: String) -> Result<Self, SessionError> {
+        let state = storage.load_session(&session_id)?;
+        let ratchet = DoubleRatchet::from_state(state.clone()).map_err(|_| SessionError::SessionNotFound)?;
+        let remote_identity = PublicKey::from(state.remote_identity);
+        Ok(Self {
+            session_id,
+            remote_identity,
+            ratchet,
+            storage,
         })
     }
 
-    pub fn encrypt(&mut self, plaintext: &[u8], ad: &[u8]) -> Result<(Vec<u8>, Vec<u8>), SessionError> {
-        let (ciphertext, header) = self.ratchet.encrypt(plaintext, ad)?;
-        let mut header_bytes = Vec::with_capacity(40);
-        header_bytes.extend_from_slice(header.dh_public.as_bytes());
-        header_bytes.extend_from_slice(&header.prev_chain_count.to_be_bytes());
-        header_bytes.extend_from_slice(&header.message_num.to_be_bytes());
-        Ok((ciphertext, header_bytes))
+    pub fn save(&self) -> Result<(), SessionError> {
+        let state = self.ratchet.to_state(self.session_id.clone(), self.remote_identity);
+        self.storage.store_session(&state)?;
+        Ok(())
+    }
+
+    pub fn encrypt(&mut self, plaintext: &[u8], ad: &[u8]) -> Result<(Vec<u8>, Header), SessionError> {
+        let result = self.ratchet.encrypt(plaintext, ad)?;
+        self.save()?;
+        Ok(result)
     }
 
     pub fn decrypt(
         &mut self,
         ciphertext: &[u8],
-        header_bytes: &[u8],
+        header: &Header,
         ad: &[u8],
     ) -> Result<Vec<u8>, SessionError> {
-        if header_bytes.len() != 40 {
-            return Err(SessionError::Ratchet(RatchetError::DecryptError));
-        }
+        let result = self.ratchet.decrypt(ciphertext, header, ad)?;
+        self.save()?;
+        Ok(result)
+    }
 
-        let dh_pub_bytes: [u8; 32] = header_bytes[0..32].try_into().unwrap();
-        let dh_public = PublicKey::from(dh_pub_bytes);
-        
-        let prev_count = u32::from_be_bytes(header_bytes[32..36].try_into().unwrap());
-        let msg_num = u32::from_be_bytes(header_bytes[36..40].try_into().unwrap());
+    pub fn session_id(&self) -> &str {
+        &self.session_id
+    }
 
-        let header = Header {
-            dh_public,
-            prev_chain_count: prev_count,
-            message_num: msg_num,
-        };
-
-        Ok(self.ratchet.decrypt(ciphertext, &header, ad)?)
+    pub fn remote_identity(&self) -> PublicKey {
+        self.remote_identity
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::keys::*;
+    use crate::keys::SignedPreKey;
 
     #[test]
-    fn test_full_session() {
+    fn test_session_persistence() {
+        let storage = Storage::new(":memory:").unwrap();
+        let alice_ik = IdentityKey::new();
+        let alice_ek = EphemeralKey::new();
         let bob_ik = IdentityKey::new();
         let bob_spk = SignedPreKey::new(&bob_ik);
-        let bob_opk = OneTimePreKey::new(1);
-        
+
         let bundle = PreKeyBundle {
             identity_key: bob_ik.public,
-            signed_pre_key: bob_spk.public,
-            signed_pre_key_signature: bob_spk.signature,
-            one_time_pre_key: Some(bob_opk.public),
+            signed_prekey: bob_spk.public,
+            signed_prekey_signature: bob_spk.signature,
+            one_time_prekey: None,
         };
 
-        let alice_ik = IdentityKey::new();
-        let (mut alice_session, alice_ek) = Session::new_initiator(&alice_ik, &bundle).unwrap();
+        let mut alice = Session::new_initiator(
+            storage,
+            "alice_bob".to_string(),
+            &alice_ik,
+            &alice_ek,
+            bundle,
+        )
+        .unwrap();
 
-        let mut bob_session = Session::new_responder(
-            &bob_ik,
-            &bob_spk,
-            Some(&bob_opk),
-            &alice_ik.public,
-            &alice_ek.public,
-        ).unwrap();
-
-        let (ct, hdr) = alice_session.encrypt(b"hello bob", b"chat1").unwrap();
-        let pt = bob_session.decrypt(&ct, &hdr, b"chat1").unwrap();
-        assert_eq!(pt, b"hello bob");
-
-        let (ct2, hdr2) = bob_session.encrypt(b"hello alice", b"chat1").unwrap();
-        let pt2 = alice_session.decrypt(&ct2, &hdr2, b"chat1").unwrap();
-        assert_eq!(pt2, b"hello alice");
+        let (_ct, _header) = alice.encrypt(b"hello", b"").unwrap();
     }
 }

@@ -9,7 +9,7 @@ pub struct SkippedMessageKey {
     pub message_key: [u8; 32],
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Serialize, Deserialize, Clone)]
 pub struct SessionState {
     pub session_id: String,
     pub remote_identity: [u8; 32],
@@ -29,7 +29,7 @@ pub struct SessionState {
     pub max_skip: u32,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Serialize, Deserialize, Clone)]
 pub struct IdentityState {
     #[serde(with = "serde_bytes")]
     pub identity_secret: [u8; 32],
@@ -43,4 +43,3 @@ pub struct IdentityState {
     pub signed_prekey_signature: [u8; 64],
     pub one_time_prekeys: HashMap<u32, Vec<u8>>,
 }
-
