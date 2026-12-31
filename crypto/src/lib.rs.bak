@@ -1,0 +1,23 @@
+// src/lib.rs
+mod session;
+
+pub use session::{Session, SessionError, PreKeyBundle};
+
+// Your other crypto modules
+mod cipher;
+mod x25519;
+mod kdf;
+
+pub use cipher::*;
+pub use x25519::*;
+pub use kdf::*;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn session_creates() {
+        let _s = Session::new();
+    }
+}

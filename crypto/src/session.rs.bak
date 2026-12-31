@@ -1,0 +1,78 @@
+// src/session.rs
+use thiserror::Error;
+
+#[derive(Debug, Error)]
+pub enum SessionError {
+    #[error("invalid prekey bundle")]
+    InvalidPreKeyBundle,
+    #[error("session not initialized")]
+    NotInitialized,
+    #[error("decryption failed")]
+    DecryptionFailed,
+}
+
+#[derive(Debug, Clone)]
+pub struct PreKeyBundle {
+    pub identity_key: [u8; 32],
+    pub signed_prekey: [u8; 32],
+    pub signature: [u8; 64],
+    pub one_time_prekey: Option<[u8; 32]>,
+}
+
+impl PreKeyBundle {
+    pub fn new(
+        identity_key: [u8; 32],
+        signed_prekey: [u8; 32], 
+        signature: [u8; 64],
+        one_time_prekey: Option<[u8; 32]>,
+    ) -> Self {
+        Self {
+            identity_key,
+            signed_prekey,
+            signature,
+            one_time_prekey,
+        }
+    }
+}
+
+#[derive(Debug)]
+pub struct Session {
+    session_id: [u8; 16],
+    state: SessionState,
+}
+
+#[derive(Debug)]
+enum SessionState {
+    Uninitialized,
+    Initialized { remote_bundle: PreKeyBundle },
+    Established,
+}
+
+impl Session {
+    pub fn new() -> Self {
+        Self {
+            session_id: rand::random(),
+            state: SessionState::Uninitialized,
+        }
+    }
+
+    pub fn init_with_bundle(&mut self, bundle: PreKeyBundle) -> Result<(), SessionError> {
+        if bundle.signature.len() != 64 {
+            return Err(SessionError::InvalidPreKeyBundle);
+        }
+        self.state = SessionState::Initialized {
+            remote_bundle: bundle,
+        };
+        Ok(())
+    }
+
+    pub fn is_established(&self) -> bool {
+        matches!(self.state, SessionState::Established)
+    }
+}
+
+impl Default for Session {
+    fn default() -> Self {
+        Self::new()
+    }
+}
