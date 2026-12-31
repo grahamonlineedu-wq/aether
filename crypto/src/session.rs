@@ -1,6 +1,5 @@
 use thiserror::Error;
 use x25519_dalek::PublicKey;
-use zeroize::{Zeroize, ZeroizeOnDrop};
 
 use crate::{
     keys::{EphemeralKey, IdentityKey, OneTimePreKey, SignedPreKey},
@@ -25,9 +24,9 @@ pub struct PreKeyBundle {
     pub one_time_pre_key: Option<PublicKey>,
 }
 
-#[derive(Zeroize, ZeroizeOnDrop)]
 pub struct Session {
     ratchet: DoubleRatchet,
+    #[allow(dead_code)]
     is_initiator: bool,
 }
 
@@ -52,7 +51,7 @@ impl Session {
             ek.public,
         );
         
-        ratchet.dh_ratchet(their_bundle.signed_pre_key)?;
+        ratchet.init_sending_chain(their_bundle.signed_pre_key)?;
 
         Ok((
             Self {
@@ -63,6 +62,7 @@ impl Session {
         ))
     }
 
+    /// FIXED: Bob must do full DH ratchet on init to get sending_chain ready
     pub fn new_responder(
         our_ik: &IdentityKey,
         our_spk: &SignedPreKey,
@@ -72,7 +72,15 @@ impl Session {
     ) -> Result<Self, SessionError> {
         let sk = X3DH::agree_bob(our_ik, our_spk, our_opk, their_ik, their_ek)?;
 
-        let mut ratchet = DoubleRatchet::new(sk);
+        // Start with SPK as Bob's ratchet key
+        let mut ratchet = DoubleRatchet::new_with_ephemeral(
+            sk,
+            our_spk.secret.clone(),
+            our_spk.public,
+        );
+
+        // CRITICAL: Do full DH ratchet step with Alice's EK
+        // This creates BOTH receiving and sending chains and rotates Bob to B1
         ratchet.dh_ratchet(*their_ek)?;
 
         Ok(Self {
@@ -113,10 +121,6 @@ impl Session {
         };
 
         Ok(self.ratchet.decrypt(ciphertext, &header, ad)?)
-    }
-
-    pub fn public_key(&self) -> PublicKey {
-        self.ratchet.public_key()
     }
 }
 

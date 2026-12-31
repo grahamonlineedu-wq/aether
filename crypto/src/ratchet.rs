@@ -18,15 +18,17 @@ pub enum RatchetError {
     DhError,
     #[error("Key derivation failed")]
     KdfError,
+    #[error("Chain not initialized")]
+    ChainError,
 }
 
 #[derive(Zeroize, ZeroizeOnDrop)]
-struct SymmetricRatchet {
+pub struct SymmetricRatchet {
     chain_key: [u8; 32],
 }
 
 impl SymmetricRatchet {
-    fn new(initial_ck: [u8; 32]) -> Self {
+    pub fn new(initial_ck: [u8; 32]) -> Self {
         Self {
             chain_key: initial_ck,
         }
@@ -73,32 +75,25 @@ impl DhRatchet {
         }
     }
 
-    fn step(
-        &mut self,
-        their_public: PublicKey,
-        root_key: &mut [u8; 32],
-    ) -> Result<[u8; 32], RatchetError> {
-        self.their_public = Some(their_public);
+    fn dh(&self, their_public: PublicKey, root_key: &[u8; 32]) -> Result<([u8; 32], [u8; 32]), RatchetError> {
         let dh_output = self.our_secret.diffie_hellman(&their_public);
-
         let hk = Hkdf::<Sha256>::new(Some(root_key), dh_output.as_bytes());
         let mut new_rk = [0u8; 32];
         let mut new_ck = [0u8; 32];
-
         hk.expand(b"AETHER_RK", &mut new_rk)
             .map_err(|_| RatchetError::KdfError)?;
         hk.expand(b"AETHER_CK", &mut new_ck)
             .map_err(|_| RatchetError::KdfError)?;
+        Ok((new_rk, new_ck))
+    }
 
-        *root_key = new_rk;
-
+    fn rotate(&mut self) {
         self.our_secret = StaticSecret::random_from_rng(rand::rngs::OsRng);
         self.our_public = PublicKey::from(&self.our_secret);
-
-        Ok(new_ck)
     }
 }
 
+#[derive(Zeroize, ZeroizeOnDrop)]
 pub struct DoubleRatchet {
     root_key: [u8; 32],
     dh_ratchet: DhRatchet,
@@ -138,16 +133,58 @@ impl DoubleRatchet {
         }
     }
 
+    /// For Bob: X3DH responder. Initial ratchet keypair is SPK.
+    /// Sets up receiving chain from Alice's EK. Does NOT rotate.
+    /// Bob keeps SPK until his first send.
+    pub fn new_responder(
+        shared_secret: [u8; 32],
+        spk_secret: StaticSecret,
+        spk_public: PublicKey,
+        their_ek: PublicKey,
+    ) -> Result<Self, RatchetError> {
+        let dh = DhRatchet::new_with_keypair(spk_secret, spk_public);
+        let (new_rk, recv_ck) = dh.dh(their_ek, &shared_secret)?;
+        
+        Ok(Self {
+            root_key: new_rk,
+            dh_ratchet: DhRatchet {
+                our_secret: dh.our_secret.clone(), // FIXED: .clone() required
+                our_public: dh.our_public,
+                their_public: Some(their_ek),
+            },
+            sending_chain: None,
+            receiving_chain: Some(SymmetricRatchet::new(recv_ck)),
+            send_count: 0,
+            recv_count: 0,
+            prev_send_count: 0,
+        })
+    }
+
     pub fn public_key(&self) -> PublicKey {
         self.dh_ratchet.our_public
     }
 
+    /// CORRECT SIGNAL SPEC: When receiving new DH key:
+    /// 1. DH with OLD our_key -> new RK + receiving CK
+    /// 2. Rotate to NEW our_key
+    /// 3. DH with NEW our_key -> new RK + sending CK
     pub fn dh_ratchet(&mut self, their_public: PublicKey) -> Result<(), RatchetError> {
-        let recv_ck = self.dh_ratchet.step(their_public, &mut self.root_key)?;
+        if self.dh_ratchet.their_public == Some(their_public) {
+            return Ok(());
+        }
+
+        // Step 1: DH with current keypair for receiving chain
+        let (rk_intermediate, recv_ck) = self.dh_ratchet.dh(their_public, &self.root_key)?;
         self.receiving_chain = Some(SymmetricRatchet::new(recv_ck));
 
-        let send_ck = self.dh_ratchet.step(their_public, &mut self.root_key)?;
+        // Step 2: Rotate to new keypair for future sending
+        self.dh_ratchet.rotate();
+
+        // Step 3: DH with NEW keypair for sending chain
+        let (new_rk, send_ck) = self.dh_ratchet.dh(their_public, &rk_intermediate)?;
+        self.root_key = new_rk;
         self.sending_chain = Some(SymmetricRatchet::new(send_ck));
+        self.dh_ratchet.their_public = Some(their_public);
 
         self.prev_send_count = self.send_count;
         self.send_count = 0;
@@ -155,25 +192,30 @@ impl DoubleRatchet {
         Ok(())
     }
 
+    /// For Alice after X3DH. Uses EK, does NOT rotate.
+    pub fn init_sending_chain(&mut self, their_public: PublicKey) -> Result<(), RatchetError> {
+        let (new_rk, send_ck) = self.dh_ratchet.dh(their_public, &self.root_key)?;
+        self.root_key = new_rk;
+        self.sending_chain = Some(SymmetricRatchet::new(send_ck));
+        self.dh_ratchet.their_public = Some(their_public);
+        self.send_count = 0;
+        Ok(())
+    }
+
     pub fn encrypt(&mut self, plaintext: &[u8], ad: &[u8]) -> Result<(Vec<u8>, Header), RatchetError> {
         let mk = self
             .sending_chain
             .as_mut()
-            .ok_or(RatchetError::EncryptError)?
+            .ok_or(RatchetError::ChainError)?
             .next()?;
 
         let cipher = Aes256Gcm::new_from_slice(&mk).map_err(|_| RatchetError::EncryptError)?;
-
         let mut nonce_bytes = [0u8; 12];
         nonce_bytes[8..].copy_from_slice(&self.send_count.to_be_bytes());
         let nonce = Nonce::from_slice(&nonce_bytes);
 
-        let payload = Payload {
-            msg: plaintext,
-            aad: ad,
-        };
         let ciphertext = cipher
-            .encrypt(nonce, payload)
+            .encrypt(nonce, Payload { msg: plaintext, aad: ad })
             .map_err(|_| RatchetError::EncryptError)?;
 
         let header = Header {
@@ -203,17 +245,12 @@ impl DoubleRatchet {
             .next()?;
 
         let cipher = Aes256Gcm::new_from_slice(&mk).map_err(|_| RatchetError::DecryptError)?;
-
         let mut nonce_bytes = [0u8; 12];
         nonce_bytes[8..].copy_from_slice(&header.message_num.to_be_bytes());
         let nonce = Nonce::from_slice(&nonce_bytes);
 
-        let payload = Payload {
-            msg: ciphertext,
-            aad: ad,
-        };
         let plaintext = cipher
-            .decrypt(nonce, payload)
+            .decrypt(nonce, Payload { msg: ciphertext, aad: ad })
             .map_err(|_| RatchetError::DecryptError)?;
 
         self.recv_count += 1;
@@ -237,8 +274,8 @@ mod tests {
         let mut alice = DoubleRatchet::new(shared_secret);
         let mut bob = DoubleRatchet::new(shared_secret);
 
+        alice.init_sending_chain(bob.public_key()).unwrap();
         bob.dh_ratchet(alice.public_key()).unwrap();
-        alice.dh_ratchet(bob.public_key()).unwrap();
 
         let (ct1, h1) = alice.encrypt(b"Hello Bob", b"AD").unwrap();
         let pt1 = bob.decrypt(&ct1, &h1, b"AD").unwrap();
@@ -257,8 +294,9 @@ mod tests {
     fn test_forward_secrecy() {
         let mut alice = DoubleRatchet::new([1u8; 32]);
         let mut bob = DoubleRatchet::new([1u8; 32]);
+        
+        alice.init_sending_chain(bob.public_key()).unwrap();
         bob.dh_ratchet(alice.public_key()).unwrap();
-        alice.dh_ratchet(bob.public_key()).unwrap();
 
         let (ct1, h1) = alice.encrypt(b"msg1", b"").unwrap();
         let _ = alice.encrypt(b"msg2", b"").unwrap();
