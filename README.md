@@ -62,3 +62,4 @@ git commit -m "fix: resolve README merge conflict
 - Lock README to PROJECT AETHER chat system
 - Clean conflict markers"
 git push origin main
+# aether
